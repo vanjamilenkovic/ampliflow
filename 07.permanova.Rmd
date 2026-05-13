@@ -1,0 +1,269 @@
+---
+title: "PERMANOVA — Beta Diversity Statistics"
+output: html_document
+date: "2025-06-09"
+author: "Vanja Milenkovic"
+---
+
+> **Prerequisite:** Run `03.phyloseq.Rmd` first to generate `pseq.rds`.
+> `col_stat_vars`, `col_block`, `formula_full`, and `formula_best` are
+> defined in `03.phyloseq.Rmd`'s config block.
+
+Tests whether experimental variables significantly explain variation in
+community composition (Bray-Curtis dissimilarities). Includes: single-factor
+tests, full model selection, per-location analysis across multiple distances,
+dispersion homogeneity (betadisper), and pairwise post-hoc PERMANOVA.
+
+All tests are stratified by `col_block` (e.g. tree/individual) to account
+for repeated-measures structure.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## ── USER CONFIGURATION ────────────────────────────────────────────────────────
+
+```{r user-config}
+library(here)
+
+file_pseq_rds <- here("pseq.rds")
+
+# ── Metadata column names ─────────────────────────────────────────────────────
+col_stat_vars <- c("Health", "Treatment", "Timepoint")   # main effects to test
+col_block     <- "Oak"           # blocking variable (strata in adonis2)
+col_location  <- "Location"      # variable for per-location subsetting
+
+# ── PERMANOVA formulas ────────────────────────────────────────────────────────
+# Update formula_best after inspecting full_model results.
+formula_full <- "~ Location + Timepoint + Health + Treatment +
+                   Location:Health + Location:Treatment + Location:Timepoint +
+                   Health:Treatment + Treatment:Timepoint + Location:Health:Treatment"
+
+formula_best <- "~ Health + Treatment + Timepoint + Health:Treatment"
+
+# ── Distances for per-location analysis ──────────────────────────────────────
+beta_distances <- c("bray", "unifrac", "wunifrac")
+
+# ── Number of permutations ────────────────────────────────────────────────────
+n_perm <- 999   # increase to 9999 for final publication
+```
+
+---
+
+## Load packages
+
+```{r load-packages}
+library(phyloseq)
+library(vegan)
+library(microbiome)
+library(dplyr)
+library(purrr)
+library(tibble)
+library(readr)
+library(pairwiseAdonis)
+library(here)
+```
+
+## Load data
+
+```{r load-data}
+pseq <- readRDS(file_pseq_rds)
+
+ps0  <- microbiome::transform(pseq, "compositional")
+meta <- meta(ps0)
+
+dist_bray <- phyloseq::distance(ps0, method = "bray")
+
+dir.create("results", showWarnings = FALSE)
+```
+
+## Single-factor PERMANOVA
+
+Each variable in `col_stat_vars` is tested independently, stratified by
+`col_block`.
+
+```{r single-factor}
+for (v in col_stat_vars) {
+  cat("\n──", v, "──\n")
+  f <- as.formula(paste("dist_bray ~", v))
+  print(adonis2(f, data = meta, permutations = n_perm,
+                strata = meta[[col_block]]))
+}
+```
+
+## Model selection — full dataset
+
+```{r full-model}
+full_model <- adonis2(
+  as.formula(paste("dist_bray", formula_full)),
+  data         = meta,
+  permutations = n_perm,
+  strata       = meta[[col_block]],
+  by           = "term"
+)
+full_model
+
+write.csv(as.data.frame(full_model),
+          "results/permanova_full_model.csv", row.names = TRUE)
+```
+
+```{r best-model}
+# Update formula_best in the config above after reviewing full_model output.
+best_model <- adonis2(
+  as.formula(paste("dist_bray", formula_best)),
+  data         = meta,
+  permutations = n_perm,
+  strata       = meta[[col_block]],
+  by           = "term"
+)
+best_model
+
+write.csv(as.data.frame(best_model),
+          "results/permanova_best_model.csv", row.names = TRUE)
+```
+
+## Per-location PERMANOVA across multiple distances
+
+Runs `Health + Treatment + Timepoint` (marginal tests) for each
+Location × Distance combination.
+
+```{r per-location}
+tidy_adonis2 <- function(a2, location, dist_name) {
+  as.data.frame(a2) %>%
+    rownames_to_column("term") %>%
+    filter(term %in% c(col_stat_vars, paste(col_stat_vars, collapse = ":"))) %>%
+    transmute(
+      Location = location,
+      Distance = dist_name,
+      Term     = term,
+      Df, SumOfSqs, R2,
+      F        = `F`,
+      p_value  = `Pr(>F)`
+    )
+}
+
+# Lock factor levels globally
+sd_global <- sample_data(pseq)
+for (v in c(col_stat_vars, col_block, col_location)) {
+  sd_global[[v]] <- factor(sd_global[[v]])
+}
+sample_data(pseq) <- sd_global
+
+locations    <- levels(sample_data(pseq)[[col_location]])
+results_list <- list()
+
+for (loc in locations) {
+  ps_loc <- subset_samples(pseq, .data[[col_location]] == loc)
+  ps_loc <- prune_samples(sample_sums(ps_loc) > 0, ps_loc)
+  ps_loc <- prune_taxa(taxa_sums(ps_loc) > 0, ps_loc)
+
+  if (nsamples(ps_loc) < 4) {
+    message("Skipping '", loc, "': too few samples.")
+    next
+  }
+
+  meta_loc <- as(sample_data(ps_loc), "data.frame")
+  for (v in c(col_stat_vars, col_block)) {
+    meta_loc[[v]] <- factor(meta_loc[[v]],
+                            levels = levels(sd_global[[v]]))
+  }
+
+  for (dm in beta_distances) {
+    dist_obj <- phyloseq::distance(ps_loc, method = dm)
+    f        <- as.formula(
+      paste("dist_obj ~", paste(col_stat_vars, collapse = " + "))
+    )
+    a2 <- adonis2(f, data = meta_loc, permutations = n_perm,
+                  strata = meta_loc[[col_block]], by = "margin")
+
+    results_list[[paste(loc, dm, sep = "|")]] <- tidy_adonis2(a2, loc, dm)
+  }
+}
+
+permanova_table <- bind_rows(results_list) %>%
+  group_by(Location, Distance) %>%
+  mutate(p_FDR_within_panel = p.adjust(p_value, method = "fdr")) %>%
+  ungroup() %>%
+  mutate(p_FDR_global = p.adjust(p_value, method = "fdr"))
+
+write_csv(permanova_table, "results/permanova_per_location.csv")
+print(permanova_table %>%
+        mutate(across(c(R2, F, p_value, p_FDR_within_panel), ~ round(.x, 4))))
+```
+
+## Dispersion homogeneity (betadisper)
+
+Tests whether group dispersion (spread) differs between groups — a
+necessary assumption check for PERMANOVA.
+
+```{r betadisper}
+disp_results <- lapply(col_stat_vars, function(f) {
+  bd <- betadisper(dist_bray, meta[[f]])
+  pt <- permutest(bd)
+  data.frame(Factor  = f,
+             Df      = pt$tab[1, "Df"],
+             F_value = pt$tab[1, "F"],
+             Pr      = pt$tab[1, "Pr(>F)"])
+})
+
+disp_df <- bind_rows(disp_results)
+write.csv(disp_df, "results/betadisper_results.csv", row.names = FALSE)
+print(disp_df)
+```
+
+## Pairwise post-hoc PERMANOVA
+
+```{r pairwise-permanova}
+for (v in col_stat_vars) {
+  cat("\n── Pairwise PERMANOVA:", v, "──\n")
+  print(pairwise.adonis(dist_bray, factors = meta[[v]]))
+}
+```
+
+```{r pairwise-custom}
+# Custom pairwise function with FDR correction across all comparisons
+pairwise_permanova_df <- function(meta, distmat, fac, perm = n_perm) {
+  lvls  <- unique(meta[[fac]])
+  combs <- combn(lvls, 2, simplify = FALSE)
+
+  map_dfr(combs, function(pair) {
+    sub_meta       <- meta[meta[[fac]] %in% pair, , drop = FALSE]
+    sub_dist       <- as.matrix(distmat)[rownames(sub_meta), rownames(sub_meta)] %>% as.dist()
+    sub_meta$Group <- sub_meta[[fac]]
+
+    ad  <- adonis2(sub_dist ~ Group, data = sub_meta,
+                   permutations = perm, by = "margin")
+    out <- as.data.frame(ad) %>%
+      rownames_to_column("Term") %>%
+      filter(Term == "Group")
+
+    tibble(Factor     = fac,
+           Comparison = paste(pair, collapse = " vs "),
+           Df         = out$Df,
+           SumOfSqs   = out$SumOfSqs,
+           R2         = out$R2,
+           F          = out$F,
+           p.value    = out$`Pr(>F)`)
+  })
+}
+
+# Add interaction column
+meta_df <- as(sample_data(ps0), "data.frame")
+meta_df$Interaction <- interaction(meta_df[[col_stat_vars[1]]],
+                                   meta_df[[col_stat_vars[2]]], sep = "_")
+
+factors_pw <- c(col_stat_vars, "Interaction")
+pw_all <- map_dfr(factors_pw,
+                  ~ pairwise_permanova_df(meta_df, dist_bray, .x)) %>%
+  group_by(Factor) %>%
+  mutate(p.adj  = p.adjust(p.value, method = "BH"),
+         Signif = case_when(p.adj < 0.001 ~ "***",
+                            p.adj < 0.01  ~ "**",
+                            p.adj < 0.05  ~ "*",
+                            p.adj < 0.1   ~ ".",
+                            TRUE          ~ "ns")) %>%
+  ungroup()
+
+write.csv(pw_all, "results/pairwise_permanova.csv", row.names = FALSE)
+print(pw_all)
+```

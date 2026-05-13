@@ -1,0 +1,489 @@
+---
+title: "Differential Abundance — DESeq2"
+output: html_document
+date: "2025-06-10"
+author: "Vanja Milenkovic"
+---
+
+> **Prerequisite:** Run `03.phyloseq.Rmd` first to generate `pseq.rds`.
+> `col_group`, `col_timepoint`, and `col_location` are defined in that
+> script's config block.
+
+DESeq2 differential abundance analysis comparing treatment groups against a
+reference. Includes: full-dataset contrasts, per-timepoint contrasts, volcano
+plots, and a ComplexHeatmap of the top differentially abundant ASVs.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## ── USER CONFIGURATION ────────────────────────────────────────────────────────
+
+```{r user-config}
+library(here)
+
+file_pseq_rds <- here("pseq.rds")
+
+# ── Metadata column names ─────────────────────────────────────────────────────
+col_group     <- "Health_Treatment"   # grouping variable for DESeq2 design
+col_timepoint <- "Timepoint"          # used for per-timepoint subsetting
+col_location  <- "Location"           # used for per-location subsetting
+
+# ── DESeq2 contrasts ──────────────────────────────────────────────────────────
+# Reference group (denominator in fold-change calculation).
+deseq_reference <- "healthy-control"
+
+# Groups to compare against the reference (numerators).
+deseq_contrasts <- c("healthy-mulch", "diseased-control", "diseased-mulch")
+
+# ── Pretty labels for volcano plot titles ─────────────────────────────────────
+deseq_label_map <- c(
+  "healthy-control"  = "Non-symptomatic control",
+  "healthy-mulch"    = "Non-symptomatic mulch",
+  "diseased-control" = "Symptomatic control",
+  "diseased-mulch"   = "Symptomatic mulch"
+)
+
+# ── Significance thresholds ───────────────────────────────────────────────────
+alpha_cutoff <- 0.05   # FDR threshold
+fc_cutoff    <- 1      # |log2FC| threshold for volcano colouring
+
+# ── Heatmap settings ──────────────────────────────────────────────────────────
+n_top_heatmap <- 25    # top N ASVs by maximum |log2FC| across all contrasts
+
+# ── Timepoint order (set to NULL to use alphabetical order) ───────────────────
+timepoint_levels <- NULL   # e.g. c("May-22", "Sep-22", "May-23", "Sep-23")
+```
+
+---
+
+## Load packages
+
+```{r load-packages}
+suppressPackageStartupMessages({
+  library(phyloseq)
+  library(DESeq2)
+  library(ComplexHeatmap)
+  library(circlize)
+  library(RColorBrewer)
+  library(matrixStats)
+  library(dplyr)
+  library(tidyr)
+  library(purrr)
+  library(tibble)
+  library(readr)
+  library(ggplot2)
+  library(ggrepel)
+  library(patchwork)
+  library(stringr)
+  library(here)
+})
+```
+
+## Load data and prepare count matrix
+
+Counts are extracted from the phyloseq object (raw, unrarefied reads are
+required for DESeq2 — do not use a transformed or rarefied object).
+
+```{r load-data}
+pseq <- readRDS(file_pseq_rds)
+
+# Extract raw count matrix (taxa × samples) and transpose to samples × taxa
+counts_mat <- as(otu_table(pseq), "matrix")
+if (taxa_are_rows(pseq)) counts_mat <- t(counts_mat)
+counts_mat <- t(counts_mat)          # back to taxa × samples for DESeq2
+
+# Extract and coerce metadata
+meta_df <- as(sample_data(pseq), "data.frame")
+meta_df[[col_group]] <- factor(meta_df[[col_group]])
+
+# Align samples
+shared <- intersect(colnames(counts_mat), rownames(meta_df))
+counts_mat <- counts_mat[, shared, drop = FALSE]
+meta_df    <- meta_df[shared, , drop = FALSE]
+
+# Convert to integer (DESeq2 requirement)
+mode(counts_mat) <- "integer"
+
+# Taxonomy table for labelling
+tax_df <- as.data.frame(tax_table(pseq))
+
+dir.create("results", showWarnings = FALSE)
+dir.create("graphs",  showWarnings = FALSE)
+```
+
+## Build per-ASV taxonomy label
+
+Assigns each ASV the deepest available taxonomic rank; falls back to the ASV
+ID if no rank is assigned.
+
+```{r tax-labels}
+ranks <- intersect(c("Kingdom","Phylum","Class","Order","Family","Genus","Species"),
+                   colnames(tax_df))
+
+get_deepest_label <- function(x) {
+  x  <- as.character(x)
+  ix <- tail(which(!is.na(x) & x != "" & !grepl("^Incertae", x)), 1)
+  if (length(ix) == 0) return(NA_character_)
+  # Append species if present and non-empty
+  if ("Species" %in% names(x) && !is.na(x["Species"]) && x["Species"] != "") {
+    return(paste(x["Genus"], x["Species"]))
+  }
+  as.character(x[ix])
+}
+
+tax_sub     <- tax_df[rownames(counts_mat), ranks, drop = FALSE]
+asv_labels  <- apply(tax_sub, 1, get_deepest_label)
+asv_labels[is.na(asv_labels)] <- rownames(counts_mat)[is.na(asv_labels)]
+asv_labels  <- make.unique(asv_labels, sep = "_")
+rownames(counts_mat) <- asv_labels
+```
+
+## Set reference level
+
+```{r set-reference}
+meta_df[[col_group]] <- relevel(
+  factor(meta_df[[col_group]]),
+  ref = deseq_reference
+)
+levels(meta_df[[col_group]])
+```
+
+## ── FULL-DATASET ANALYSIS ─────────────────────────────────────────────────────
+
+## Build DESeq2 dataset
+
+```{r build-dds}
+dds <- DESeqDataSetFromMatrix(
+  countData = counts_mat,
+  colData   = meta_df,
+  design    = as.formula(paste("~", col_group))
+)
+
+# Remove ASVs with very low total counts
+dds <- dds[rowSums(counts(dds)) > 10, ]
+```
+
+## Run DESeq2
+
+```{r run-deseq2}
+dds <- DESeq(dds, sfType = "poscounts", fitType = "parametric")
+```
+
+## Extract results for each contrast
+
+```{r extract-results}
+res_list <- setNames(
+  lapply(deseq_contrasts, function(tr) {
+    results(dds,
+            contrast = c(col_group, tr, deseq_reference),
+            alpha    = alpha_cutoff)
+  }),
+  deseq_contrasts
+)
+
+# Summary of DE counts per contrast
+cat("Differentially abundant ASVs (padj <", alpha_cutoff, "):\n")
+for (nm in names(res_list)) {
+  res   <- res_list[[nm]]
+  n_sig <- sum(res$padj < alpha_cutoff, na.rm = TRUE)
+  n_up  <- sum(res$padj < alpha_cutoff & res$log2FoldChange > 0, na.rm = TRUE)
+  n_dn  <- sum(res$padj < alpha_cutoff & res$log2FoldChange < 0, na.rm = TRUE)
+  cat(sprintf("  %s vs %s: %d total (%d up, %d down)\n",
+              nm, deseq_reference, n_sig, n_up, n_dn))
+}
+```
+
+## Save full-dataset results
+
+```{r save-results}
+res_df <- map_dfr(names(res_list), function(tr) {
+  as.data.frame(res_list[[tr]]) %>%
+    rownames_to_column("ASV") %>%
+    mutate(contrast   = paste(tr, "vs", deseq_reference),
+           numerator  = tr,
+           denominator = deseq_reference)
+}) %>%
+  select(ASV, contrast, numerator, denominator, everything())
+
+write_csv(res_df, "results/deseq2_results_full.csv")
+```
+
+## Volcano plots — helper function
+
+```{r volcano-helper}
+pretty_label <- function(x) {
+  x    <- as.character(x)
+  norm <- x |> str_squish() |> str_to_lower() |> str_replace_all("[ _]+", "-")
+  lab  <- deseq_label_map[norm]
+  ifelse(is.na(lab), str_to_title(str_replace_all(x, "_|-", " ")), lab)
+}
+
+plot_volcano <- function(res_df, contrast_name,
+                         baseline  = deseq_reference,
+                         fc_cut    = fc_cutoff,
+                         p_cut     = alpha_cutoff,
+                         top_n     = 10) {
+  df <- as.data.frame(res_df) %>%
+    rownames_to_column("ASV") %>%
+    dplyr::rename(logFC = log2FoldChange, FDR = padj) %>%
+    mutate(
+      direction = case_when(
+        FDR < p_cut & logFC >=  fc_cut ~ "Up",
+        FDR < p_cut & logFC <= -fc_cut ~ "Down",
+        TRUE                           ~ "NS"
+      )
+    )
+
+  to_label <- bind_rows(
+    df %>% filter(direction == "Up")   %>% arrange(desc(logFC))  %>% slice_head(n = top_n),
+    df %>% filter(direction == "Down") %>% arrange(logFC)        %>% slice_head(n = top_n)
+  )
+
+  ggplot(df, aes(x = logFC, y = -log10(FDR))) +
+    geom_point(aes(color = direction), alpha = 0.6, size = 1.5) +
+    scale_color_manual(values = c(Up = "#d7191c", Down = "#2c7bb6", NS = "grey70")) +
+    geom_vline(xintercept = c(-fc_cut, fc_cut), linetype = "dashed", colour = "grey40") +
+    geom_hline(yintercept = -log10(p_cut),      linetype = "dashed", colour = "grey40") +
+    ggrepel::geom_text_repel(
+      data = to_label, aes(label = ASV),
+      size = 2.8, box.padding = 0.3, point.padding = 0.2,
+      max.overlaps = Inf, segment.color = "grey50"
+    ) +
+    labs(
+      title = paste0(pretty_label(contrast_name), "\nvs ", pretty_label(baseline)),
+      x     = expression(log[2]~Fold~Change),
+      y     = expression(-log[10]~FDR),
+      color = NULL
+    ) +
+    theme_bw(base_size = 12) +
+    theme(plot.title = element_text(size = 10))
+}
+```
+
+## Generate and save volcano plots
+
+```{r volcano-plots, fig.width=297/25.4, fig.height=210/25.4}
+vol_plots <- lapply(names(res_list), function(nm) {
+  plot_volcano(res_list[[nm]], contrast_name = nm)
+})
+
+n_col <- min(length(vol_plots), 3)
+combined_volcano <- wrap_plots(vol_plots, ncol = n_col) +
+  plot_annotation(
+    tag_levels = "A",
+    theme = theme(plot.tag = element_text(face = "bold", size = 14))
+  )
+
+ggsave("graphs/volcano_plots.png", combined_volcano,
+       width = 297, height = 210, units = "mm", dpi = 300)
+print(combined_volcano)
+```
+
+## ComplexHeatmap — top DE ASVs (full dataset)
+
+Selects the top `n_top_heatmap` ASVs by maximum |log2FC| across all contrasts,
+then plots VST-transformed, z-scored expression.
+
+```{r heatmap-full, fig.width=297/25.4, fig.height=210/25.4}
+# Top ASVs by maximum absolute fold change across all contrasts
+top_asvs <- map_dfr(names(res_list), function(tr) {
+  as.data.frame(res_list[[tr]]) %>%
+    rownames_to_column("ASV") %>%
+    filter(!is.na(padj) & padj < alpha_cutoff) %>%
+    select(ASV, log2FoldChange)
+}) %>%
+  group_by(ASV) %>%
+  summarise(max_abs_FC = max(abs(log2FoldChange), na.rm = TRUE), .groups = "drop") %>%
+  arrange(desc(max_abs_FC)) %>%
+  slice_head(n = n_top_heatmap) %>%
+  pull(ASV)
+
+if (length(top_asvs) == 0) {
+  message("No significant ASVs found; skipping heatmap.")
+} else {
+  # VST transformation
+  vsd     <- vst(dds, blind = FALSE)
+  mat     <- assay(vsd)[top_asvs, , drop = FALSE]
+  mat_z   <- t(scale(t(mat)))
+
+  # Column annotation
+  col_ann <- meta_df[colnames(mat_z), col_group, drop = FALSE]
+  col_ann[[col_group]] <- factor(col_ann[[col_group]],
+                                 levels = c(deseq_reference, deseq_contrasts))
+
+  # Sort columns by group
+  col_ord    <- order(col_ann[[col_group]])
+  mat_z      <- mat_z[, col_ord, drop = FALSE]
+  col_ann    <- col_ann[col_ord, , drop = FALSE]
+
+  # Colours
+  n_groups <- length(levels(col_ann[[col_group]]))
+  grp_cols <- setNames(
+    brewer.pal(max(n_groups, 3), "Set1")[seq_len(n_groups)],
+    levels(col_ann[[col_group]])
+  )
+  col_fun  <- colorRamp2(c(min(mat_z), 0, max(mat_z)), c("#2c7bb6", "white", "#d7191c"))
+
+  ha <- HeatmapAnnotation(
+    df  = col_ann,
+    col = setNames(list(grp_cols), col_group),
+    which = "column",
+    annotation_name_side = "left"
+  )
+
+  h <- Heatmap(
+    mat_z,
+    name              = "z-score",
+    col               = col_fun,
+    top_annotation    = ha,
+    cluster_columns   = FALSE,
+    cluster_rows      = TRUE,
+    show_column_names = FALSE,
+    row_names_side    = "left",
+    row_names_gp      = gpar(fontsize = 8)
+  )
+
+  png("graphs/heatmap_top_ASVs.png",
+      width = 297, height = 210, units = "mm", res = 300)
+  draw(h)
+  invisible(dev.off())
+  draw(h)
+}
+```
+
+## ── PER-TIMEPOINT ANALYSIS ────────────────────────────────────────────────────
+
+Runs DESeq2 independently for each timepoint to detect temporally resolved
+differential abundance patterns.
+
+```{r per-timepoint}
+timepoints <- if (!is.null(timepoint_levels)) {
+  timepoint_levels
+} else {
+  sort(unique(as.character(meta_df[[col_timepoint]])))
+}
+
+res_tp <- map_dfr(timepoints, function(tp) {
+  samp_ids  <- rownames(meta_df)[meta_df[[col_timepoint]] == tp]
+  cnt_tp    <- counts_mat[, samp_ids, drop = FALSE]
+  meta_tp   <- meta_df[samp_ids, , drop = FALSE]
+
+  # Skip timepoints with insufficient group representation
+  grp_counts <- table(meta_tp[[col_group]])
+  valid_grps <- names(grp_counts)[grp_counts >= 2]
+  if (!(deseq_reference %in% valid_grps) ||
+      length(intersect(deseq_contrasts, valid_grps)) == 0) {
+    message("Skipping timepoint '", tp, "': insufficient samples per group.")
+    return(NULL)
+  }
+
+  dds_tp <- tryCatch({
+    DESeqDataSetFromMatrix(
+      countData = cnt_tp,
+      colData   = meta_tp,
+      design    = as.formula(paste("~", col_group))
+    ) |>
+      (\(d) d[rowSums(counts(d)) > 10, ])() |>
+      DESeq(sfType = "poscounts", fitType = "parametric", quiet = TRUE)
+  }, error = function(e) {
+    message("DESeq2 failed for timepoint '", tp, "': ", conditionMessage(e))
+    return(NULL)
+  })
+  if (is.null(dds_tp)) return(NULL)
+
+  valid_contrasts <- intersect(deseq_contrasts, valid_grps)
+  map_dfr(valid_contrasts, function(tr) {
+    tryCatch(
+      results(dds_tp,
+              contrast = c(col_group, tr, deseq_reference),
+              alpha    = alpha_cutoff) |>
+        as.data.frame() |>
+        rownames_to_column("ASV") |>
+        mutate(Timepoint = tp,
+               Contrast  = paste(tr, "vs", deseq_reference)),
+      error = function(e) NULL
+    )
+  })
+})
+
+# Significant ASVs per timepoint
+res_tp_sig <- res_tp %>%
+  filter(!is.na(padj) & padj < alpha_cutoff)
+
+write_csv(res_tp,     "results/deseq2_results_by_timepoint.csv")
+write_csv(res_tp_sig, "results/deseq2_significant_by_timepoint.csv")
+
+# Summary table
+res_tp %>%
+  filter(!is.na(padj)) %>%
+  group_by(Timepoint, Contrast) %>%
+  summarise(n_sig = sum(padj < alpha_cutoff), .groups = "drop") %>%
+  print()
+```
+
+## Per-timepoint heatmap
+
+```{r heatmap-timepoint, fig.width=420/25.4, fig.height=297/25.4}
+if (nrow(res_tp_sig) == 0) {
+  message("No significant per-timepoint ASVs; skipping heatmap.")
+} else {
+  top_tp_asvs <- res_tp_sig %>%
+    group_by(ASV) %>%
+    summarise(max_abs_FC = max(abs(log2FoldChange), na.rm = TRUE), .groups = "drop") %>%
+    arrange(desc(max_abs_FC)) %>%
+    slice_head(n = n_top_heatmap) %>%
+    pull(ASV)
+
+  # Use raw counts z-scored across samples
+  mat_tp   <- counts_mat[intersect(top_tp_asvs, rownames(counts_mat)), , drop = FALSE]
+  mat_tp_z <- t(apply(mat_tp, 1, function(x) (x - mean(x)) / sd(x)))
+
+  # Order samples by timepoint then group
+  tp_factor <- factor(meta_df[[col_timepoint]],
+                      levels = if (!is.null(timepoint_levels)) timepoint_levels
+                                else sort(unique(meta_df[[col_timepoint]])))
+  col_ord_tp <- order(tp_factor, meta_df[[col_group]])
+  mat_tp_z   <- mat_tp_z[, col_ord_tp, drop = FALSE]
+  anno_tp    <- meta_df[col_ord_tp, c(col_timepoint, col_group), drop = FALSE]
+
+  n_tp  <- length(levels(tp_factor))
+  n_grp <- length(c(deseq_reference, deseq_contrasts))
+  tp_cols  <- brewer.pal(max(n_tp,  3), "Paired")[seq_len(n_tp)]
+  grp_cols2 <- brewer.pal(max(n_grp, 3), "Set1")[seq_len(n_grp)]
+
+  ha_tp <- HeatmapAnnotation(
+    df  = anno_tp,
+    col = setNames(
+      list(setNames(tp_cols, levels(tp_factor)),
+           setNames(grp_cols2, c(deseq_reference, deseq_contrasts))),
+      c(col_timepoint, col_group)
+    ),
+    which = "column",
+    annotation_name_side = "left"
+  )
+
+  col_fun2 <- colorRamp2(
+    c(min(mat_tp_z, na.rm = TRUE), 0, max(mat_tp_z, na.rm = TRUE)),
+    c("#2c7bb6", "white", "#d7191c")
+  )
+
+  h_tp <- Heatmap(
+    mat_tp_z,
+    name              = "z-score",
+    col               = col_fun2,
+    top_annotation    = ha_tp,
+    cluster_columns   = FALSE,
+    cluster_rows      = TRUE,
+    show_column_names = FALSE,
+    row_names_side    = "left",
+    row_names_gp      = gpar(fontsize = 8)
+  )
+
+  png("graphs/heatmap_top_ASVs_by_timepoint.png",
+      width = 420, height = 297, units = "mm", res = 300)
+  draw(h_tp)
+  invisible(dev.off())
+  draw(h_tp)
+}
+```

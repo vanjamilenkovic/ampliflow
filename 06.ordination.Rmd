@@ -1,0 +1,179 @@
+---
+title: "Beta Diversity — Ordination"
+output: html_document
+date: "2025-02-07"
+author: "Vanja Milenkovic"
+---
+
+> **Prerequisite:** Run `03.phyloseq.Rmd` first to generate `pseq.rds`.
+> Configuration variables (`col_color`, `col_shape`, `col_location`,
+> `beta_distances`, `group_levels`, `group_palette`) are defined in
+> `03.phyloseq.Rmd`.
+
+Ordination plots visualise overall community composition using three
+distance metrics: Bray-Curtis, UniFrac, and Weighted UniFrac. Plots are
+produced both for the full dataset and stratified by sampling location.
+
+Reference: https://joey711.github.io/phyloseq/plot_ordination-examples.html
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## ── USER CONFIGURATION ────────────────────────────────────────────────────────
+
+```{r user-config}
+library(here)
+
+file_pseq_rds <- here("pseq.rds")
+
+# ── Metadata column names ─────────────────────────────────────────────────────
+col_color    <- "Health_Treatment"
+col_shape    <- "Timepoint"
+col_location <- "Location"
+
+# ── Ordination distances to compute ──────────────────────────────────────────
+# Remove "unifrac" / "wunifrac" if no phylogenetic tree is in your pseq object.
+beta_distances <- c("bray", "unifrac", "wunifrac")
+
+# ── Group levels and colour palette for col_color ─────────────────────────────
+group_levels  <- c("Non-symptomatic control", "Non-symptomatic mulch",
+                   "Symptomatic control",     "Symptomatic mulch")
+group_palette <- c("#d95f02", "#fc8d62", "#1b9e77", "#66c2a5")
+
+# ── Mapping from raw metadata values to pretty group labels ──────────────────
+group_recode <- c(
+  "healthy-control"  = "Non-symptomatic control",
+  "healthy-mulch"    = "Non-symptomatic mulch",
+  "diseased-control" = "Symptomatic control",
+  "diseased-mulch"   = "Symptomatic mulch"
+)
+```
+
+---
+
+## Load packages
+
+```{r load-packages}
+library(phyloseq)
+library(microbiome)
+library(ggplot2)
+library(patchwork)
+library(dplyr)
+library(stringr)
+library(forcats)
+library(here)
+```
+
+## Load data
+
+```{r load-data}
+pseq <- readRDS(file_pseq_rds)
+pseq <- microbiome::transform(pseq, "compositional")
+
+# Recode and order the grouping variable
+ht_raw <- sample_data(pseq)[[col_color]] |>
+  as.character() |>
+  str_squish() |>
+  str_to_lower() |>
+  str_replace_all("[ _]+", "-")
+
+ht_new <- dplyr::recode(ht_raw, !!!group_recode)
+ht_new <- ifelse(is.na(ht_new), as.character(sample_data(pseq)[[col_color]]), ht_new)
+
+sample_data(pseq)[[col_color]] <- factor(ht_new, levels = group_levels)
+
+theme_set(theme_bw())
+```
+
+## Ordination settings
+
+```{r ordination-settings}
+combo_list <- lapply(beta_distances, function(d) {
+  list(dist   = d,
+       method = "PCoA",
+       title  = switch(d,
+         bray    = "Bray–Curtis PCoA",
+         unifrac = "UniFrac PCoA",
+         wunifrac = "Weighted UniFrac PCoA",
+         paste(toupper(d), "PCoA")))
+})
+```
+
+## Figure A — all locations combined (colour = location)
+
+```{r ordination-all-locations, fig.width=8, fig.height=10}
+plist_loc <- lapply(combo_list, function(cm) {
+  ordi <- ordinate(pseq, method = cm$method, distance = cm$dist)
+  plot_ordination(pseq, ordi, "samples",
+                  color = col_location, shape = col_shape) +
+    geom_point(size = 3) +
+    stat_ellipse(aes(group = .data[[col_location]],
+                     colour = .data[[col_location]]), size = 1) +
+    scale_colour_brewer(type = "qual", palette = "Set1") +
+    ggtitle(cm$title) +
+    theme(text = element_text(size = 14))
+})
+
+combined_loc <- wrap_plots(plist_loc, ncol = 1) +
+  plot_layout(guides = "collect")
+
+dir.create("graphs", showWarnings = FALSE)
+ggsave("graphs/ordination_all_locations.png", combined_loc,
+       width = 210, height = 297, units = "mm", dpi = 300)
+print(combined_loc)
+```
+
+## Figure B — per location (colour = treatment group)
+
+```{r ordination-per-location, fig.width=210/25.4, fig.height=297/25.4}
+make_ordi_plot <- function(ps, combo, location) {
+  ps   <- prune_samples(sample_sums(ps) > 0, ps)
+  ps   <- prune_taxa(taxa_sums(ps) > 0, ps)
+  ordi <- ordinate(ps, method = combo$method, distance = combo$dist)
+
+  p <- plot_ordination(ps, ordi, type = "samples",
+                       color = col_color, shape = col_shape) +
+    geom_point(size = 3) +
+    scale_colour_manual(
+      values = setNames(group_palette, group_levels), drop = FALSE
+    ) +
+    ggtitle(paste0(combo$title, " – ", location)) +
+    theme(text = element_text(size = 10.5))
+
+  # Add ellipses only for groups with ≥ 3 samples
+  ht_counts <- table(sample_data(ps)[[col_color]])
+  if (any(ht_counts >= 3)) {
+    p <- p + stat_ellipse(
+      aes(group  = .data[[col_color]],
+          colour = .data[[col_color]]),
+      size = 1
+    )
+  }
+  p
+}
+
+locations <- unique(na.omit(as.character(sample_data(pseq)[[col_location]])))
+
+all_plots <- list()
+for (loc in locations) {
+  ps_loc <- subset_samples(pseq, .data[[col_location]] == loc)
+  if (nsamples(ps_loc) < 2) {
+    message("Skipping '", loc, "': fewer than 2 samples.")
+    next
+  }
+  loc_plots  <- lapply(combo_list, function(cm) make_ordi_plot(ps_loc, cm, loc))
+  all_plots  <- c(all_plots, loc_plots)
+}
+
+combined_per_loc <- wrap_plots(all_plots, ncol = length(beta_distances)) +
+  plot_layout(guides = "collect") +
+  plot_annotation(tag_levels = "A") &
+  theme(legend.position = "bottom") &
+  guides(colour = guide_legend(nrow = 2, byrow = TRUE),
+         shape  = guide_legend(nrow = 2, byrow = TRUE))
+
+ggsave("graphs/ordination_per_location.png", combined_per_loc,
+       width = 210, height = 297, units = "mm", dpi = 300)
+print(combined_per_loc)
+```

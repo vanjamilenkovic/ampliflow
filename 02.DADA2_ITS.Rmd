@@ -1,0 +1,304 @@
+---
+title: "DADA2 — ITS Amplicon Sequencing (Fungi)"
+output: html_document
+date: "2025-06-13"
+author: "Vanja Milenkovic"
+---
+
+> **Start here for ITS fungal data.** This script processes paired-end ITS
+> amplicon reads through the DADA2 pipeline. Key differences from the 16S
+> workflow (`01.DADA2_16S.Rmd`):
+>
+> - `truncLen` is **omitted** — ITS amplicons vary in length so truncation
+>   would discard many valid reads. Length filtering uses `minLen` instead.
+> - Taxonomy is assigned using the **UNITE** database, not SILVA.
+> - If primers are still present, additional cutadapt steps are needed before
+>   running this script (see: https://benjjneb.github.io/dada2/ITS_workflow.html).
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## ── USER CONFIGURATION ────────────────────────────────────────────────────────
+
+```{r user-config}
+# ── Input: directory containing demultiplexed, primer-trimmed .fastq files ───
+# Reads should be named with _1.fastq (forward) and _2.fastq (reverse) suffixes.
+path_reads <- "/path/to/your/raw/reads"   # ← EDIT THIS
+
+# ── Output directory (created automatically inside path_reads) ───────────────
+path_filtered <- file.path(path_reads, "filtered")
+
+# ── Reference database ────────────────────────────────────────────────────────
+# Download UNITE from https://unite.ut.ee/repository.php
+# Use the "dynamic" general release file.
+db_unite <- "/path/to/sh_general_release_dynamic_YYYY.MM.DD.fasta"   # ← EDIT
+
+# ── Sample name extraction ────────────────────────────────────────────────────
+sample_name_split   <- "_1"
+sample_name_element <- 1
+
+# ── Filter & trim parameters ─────────────────────────────────────────────────
+# truncLen is NOT set for ITS (variable amplicon length).
+# minLen: minimum merged sequence length to retain. 50 bp is a safe lower bound.
+maxEE_fwd <- 2      # max expected errors in forward reads (slightly relaxed for ITS)
+maxEE_rev <- 2      # max expected errors in reverse reads
+minLen_fwd <- 50    # minimum read length after trimming
+minLen_rev <- 50
+
+# ── Output file names ─────────────────────────────────────────────────────────
+out_asv_table <- file.path(path_filtered, "ASV_table.csv")
+out_tax_table <- file.path(path_filtered, "tax_table.csv")
+out_taxa_rds  <- file.path(path_filtered, "taxa_table.rds")
+out_asv_fasta <- file.path(path_filtered, "abundance_ASVs.fasta")
+out_summary   <- "DADA2_ITS_summary.csv"
+
+# ── FastQC output directory ───────────────────────────────────────────────────
+path_fastqc <- file.path(path_filtered, "fastqc")
+```
+
+---
+
+## Load packages
+
+```{r load-packages}
+library(dada2);      packageVersion("dada2")
+library(ShortRead);  packageVersion("ShortRead")
+library(Biostrings); packageVersion("Biostrings")
+library(tidyverse)
+```
+
+## Locate input files
+
+```{r locate-files}
+fnFs <- sort(list.files(path_reads, pattern = "_1.fastq", full.names = TRUE))
+fnRs <- sort(list.files(path_reads, pattern = "_2.fastq", full.names = TRUE))
+
+cat("Forward reads found:", length(fnFs), "\n")
+cat("Reverse reads found:", length(fnRs), "\n")
+
+sample.names <- sapply(strsplit(basename(fnFs), sample_name_split),
+                       `[`, sample_name_element)
+head(sample.names)
+```
+
+## Quality profiles
+
+ITS amplicons are variable in length, so quality often drops sharply at the
+end of reads. There is no need to identify a single truncation point — simply
+set `minLen` and `maxEE` in the config above.
+
+```{r quality-profiles-fwd, fig.width=10, fig.height=4}
+plotQualityProfile(fnFs[1:min(4, length(fnFs))])
+```
+
+```{r quality-profiles-rev, fig.width=10, fig.height=4}
+plotQualityProfile(fnRs[1:min(4, length(fnRs))])
+```
+
+## Filter and trim
+
+For ITS, `truncLen` is omitted to preserve the full variable-length amplicon.
+`minLen` removes reads that are too short to be informative after trimming.
+
+```{r filter-trim}
+dir.create(path_filtered, showWarnings = FALSE)
+
+filtFs <- file.path(path_filtered, paste0(sample.names, "_F_filt.fastq.gz"))
+filtRs <- file.path(path_filtered, paste0(sample.names, "_R_filt.fastq.gz"))
+names(filtFs) <- sample.names
+names(filtRs) <- sample.names
+
+out <- filterAndTrim(
+  fnFs, filtFs, fnRs, filtRs,
+  maxN      = 0,
+  maxEE     = c(maxEE_fwd, maxEE_rev),
+  minLen    = c(minLen_fwd, minLen_rev),
+  truncQ    = 2,
+  rm.phix   = TRUE,
+  compress  = TRUE,
+  multithread = TRUE   # set FALSE on Windows
+)
+
+head(out)
+cat("\nFraction of reads passing filter:", round(sum(out[,2]) / sum(out[,1]), 3), "\n")
+```
+
+## Learn error rates
+
+```{r learn-errors}
+errF <- learnErrors(filtFs, multithread = TRUE, randomize = TRUE)
+errR <- learnErrors(filtRs, multithread = TRUE, randomize = TRUE)
+
+plotErrors(errF, nominalQ = TRUE)
+plotErrors(errR, nominalQ = TRUE)
+```
+
+## Dereplication
+
+```{r dereplicate}
+derepFs <- derepFastq(filtFs, verbose = TRUE)
+derepRs <- derepFastq(filtRs, verbose = TRUE)
+names(derepFs) <- sample.names
+names(derepRs) <- sample.names
+```
+
+## Denoising (sample inference)
+
+```{r denoise}
+dadaFs <- dada(derepFs, err = errF, multithread = TRUE)
+dadaRs <- dada(derepRs, err = errR, multithread = TRUE)
+
+dadaFs[[1]]
+dadaRs[[1]]
+```
+
+## Merge paired reads and build sequence table
+
+```{r merge-reads}
+mergers <- mergePairs(dadaFs, filtFs, dadaRs, filtRs, verbose = TRUE)
+head(mergers[[1]])
+
+seqtab <- makeSequenceTable(mergers)
+dim(seqtab)
+
+# ITS sequence lengths are variable — this is expected
+table(nchar(getSequences(seqtab)))
+```
+
+## Remove chimeras
+
+```{r remove-chimeras}
+seqtab.nochim <- removeBimeraDenovo(seqtab, method = "consensus",
+                                    multithread = TRUE, verbose = TRUE)
+dim(seqtab.nochim)
+
+cat("\nFraction retained after chimera removal:",
+    round(sum(seqtab.nochim) / sum(seqtab), 3), "\n")
+
+# ITS: inspect post-chimera length distribution
+table(nchar(getSequences(seqtab.nochim)))
+```
+
+## Read tracking summary
+
+```{r read-tracking}
+getN <- function(x) sum(getUniques(x))
+
+track <- cbind(
+  out,
+  sapply(dadaFs,  getN),
+  sapply(dadaRs,  getN),
+  sapply(mergers, getN),
+  rowSums(seqtab.nochim)
+)
+colnames(track) <- c("input", "filtered", "denoisedF", "denoisedR",
+                     "merged", "nonchim")
+rownames(track) <- sample.names
+
+head(track)
+```
+
+## Materials & methods summary statistics
+
+```{r summary-stats}
+summarise_dada2_dataset <- function(track, seqtab.nochim) {
+  fmt <- function(x) paste0(round(mean(x)), " ± ", round(sd(x)))
+  pct_retained    <- 100 * track[, "nonchim"] / track[, "input"]
+  asvs_per_sample <- rowSums(seqtab.nochim > 0)
+
+  data.frame(
+    Samples           = nrow(track),
+    Raw_Reads         = fmt(track[, "input"]),
+    Merged_Reads      = fmt(track[, "merged"]),
+    Nonchimeric_Reads = fmt(track[, "nonchim"]),
+    Percent_Retained  = paste0(round(mean(pct_retained), 2),
+                               "% ± ", round(sd(pct_retained), 2), "%"),
+    ASVs_per_Sample   = fmt(asvs_per_sample),
+    Total_ASVs        = ncol(seqtab.nochim)
+  )
+}
+
+summary_table <- summarise_dada2_dataset(track, seqtab.nochim)
+summary_table
+write.csv(summary_table, out_summary, row.names = FALSE)
+```
+
+## Sequence quality metrics
+
+```{r gc-content}
+seqs    <- getSequences(seqtab.nochim)
+gc_perc <- sapply(seqs, function(x) {
+  s <- strsplit(x, NULL)[[1]]
+  sum(s %in% c("G", "C")) / length(s) * 100
+})
+cat("Mean GC content:", round(mean(gc_perc), 2), "% ±", round(sd(gc_perc), 2), "%\n")
+summary(gc_perc)
+```
+
+```{r sequence-lengths}
+seq_lengths <- nchar(seqs)
+cat("Mean merged length:", round(mean(seq_lengths), 2), "bp ±",
+    round(sd(seq_lengths), 2), "bp\n")
+summary(seq_lengths)
+```
+
+## Taxonomic assignment (UNITE)
+
+```{r assign-taxonomy}
+# tryRC = TRUE: also checks the reverse complement, improving assignment rates
+taxa <- assignTaxonomy(seqtab.nochim, db_unite,
+                       multithread = TRUE, tryRC = TRUE)
+
+taxa.print <- taxa
+rownames(taxa.print) <- NULL
+head(taxa.print)
+```
+
+## Save outputs
+
+```{r save-outputs}
+saveRDS(taxa, out_taxa_rds)
+
+sq        <- getSequences(seqtab.nochim)
+names(sq) <- paste0("Abundance=", colSums(seqtab.nochim))
+writeFasta(sq, file = out_asv_fasta)
+
+write.csv(seqtab.nochim, out_asv_table)
+write.csv(taxa,          out_tax_table)
+
+cat("Outputs saved to:", path_filtered, "\n")
+```
+
+## Extract Q30 from FastQC reports
+
+```{r q30-extraction}
+library(R.utils)
+
+fastqc_zips <- list.files(path_fastqc, pattern = "_fastqc.zip$", full.names = TRUE)
+
+parse_q30 <- function(zip_path) {
+  sample_id     <- gsub("_fastqc.zip", "", basename(zip_path))
+  internal_path <- paste0(sample_id, "_fastqc/fastqc_data.txt")
+  qc_lines      <- readLines(unz(zip_path, internal_path))
+
+  start   <- grep(">>Per base sequence quality", qc_lines)
+  end     <- grep(">>END_MODULE", qc_lines)
+  block   <- qc_lines[(start + 1):(end[which(end > start)][1] - 1)]
+  block   <- block[!grepl("^#", block)]
+
+  q_table           <- read.table(text = block, header = FALSE)
+  colnames(q_table) <- c("Base", "Mean", "Median", "Lower", "Upper")
+
+  tibble(Sample = sample_id, Q30_fraction = mean(q_table$Mean >= 30))
+}
+
+if (length(fastqc_zips) > 0) {
+  q30_summary <- map_dfr(fastqc_zips, parse_q30)
+  cat("Estimated Q30:", round(mean(q30_summary$Q30_fraction) * 100, 2),
+      "% ±", round(sd(q30_summary$Q30_fraction) * 100, 2), "%\n")
+  print(q30_summary)
+} else {
+  message("No FastQC zip files found in: ", path_fastqc)
+}
+```

@@ -1,0 +1,338 @@
+---
+title: "Alpha Diversity — Statistics and Figures"
+output: html_document
+date: "2025-07-09"
+author: "Vanja Milenkovic"
+---
+
+> **Prerequisite:** Run `03.phyloseq.Rmd` first. The `col_color`, `col_shape`,
+> `col_location`, `col_block`, `alpha_indices`, and `timepoint_levels`
+> variables are read from that script's config via the saved `pseq.rds`.
+
+This script computes alpha diversity indices, tests for normality and variance
+homogeneity, runs omnibus and pairwise tests, and produces publication-quality
+figures. A mixed-effects model (lme4) accounts for repeated-measures structure
+using `col_block` as a random effect.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## ── USER CONFIGURATION ────────────────────────────────────────────────────────
+
+```{r user-config}
+library(here)
+
+file_pseq_rds <- here("pseq.rds")
+
+# ── Metadata column names ─────────────────────────────────────────────────────
+# These should match the values set in 03.phyloseq.Rmd.
+col_color    <- "Health_Treatment"   # primary grouping (x-axis / fill)
+col_shape    <- "Timepoint"          # time variable (facet / x-axis)
+col_location <- "Location"           # spatial grouping (outer facet)
+col_block    <- "Oak"                # blocking variable for mixed model
+
+# ── Alpha diversity indices ────────────────────────────────────────────────────
+# Any combination of: "observed", "diversity_shannon", "dominance_simpson",
+# "evenness_pielou". Faith's PD is added automatically when a tree is present.
+alpha_indices <- c("observed", "diversity_shannon",
+                   "dominance_simpson", "evenness_pielou")
+
+# ── Pretty labels for index facets ───────────────────────────────────────────
+index_labels <- c(
+  observed          = "Observed richness",
+  diversity_shannon = "Shannon diversity",
+  dominance_simpson = "Simpson dominance",
+  evenness_pielou   = "Pielou evenness",
+  Phylogenetic.PD   = "Faith's PD"
+)
+
+# ── Group levels and colours (col_color variable) ─────────────────────────────
+group_levels  <- c("Non-symptomatic control", "Non-symptomatic mulch",
+                   "Symptomatic control",     "Symptomatic mulch")
+group_palette <- c("#1b9e77", "#66c2a5", "#d95f02", "#fc8d62")
+
+# ── Mapping from raw col_color values to pretty group labels ──────────────────
+# Edit keys to match the actual values in your metadata.
+group_recode <- c(
+  "healthy-control"  = "Non-symptomatic control",
+  "healthy-mulch"    = "Non-symptomatic mulch",
+  "diseased-control" = "Symptomatic control",
+  "diseased-mulch"   = "Symptomatic mulch"
+)
+
+# ── Indices to log1p-transform before mixed modelling ─────────────────────────
+log1p_indices <- c("observed", "Phylogenetic.PD")
+
+# ── Output paths ─────────────────────────────────────────────────────────────
+dir.create("results", showWarnings = FALSE)
+dir.create("figures", showWarnings = FALSE)
+```
+
+---
+
+## Load packages
+
+```{r load-packages}
+suppressPackageStartupMessages({
+  library(phyloseq); library(microbiome); library(microbiomeutilities)
+  library(picante);  library(data.table); library(ape)
+  library(dplyr);    library(tidyr);      library(forcats)
+  library(stringr);  library(purrr);      library(tibble); library(readr)
+  library(ggplot2);  library(ggpubr)
+  library(rstatix);  library(car)
+  library(lme4);     library(lmerTest);   library(emmeans)
+  library(here)
+})
+rename <- dplyr::rename
+```
+
+## Load data and compute alpha diversity
+
+```{r load-compute}
+pseq <- readRDS(file_pseq_rds)
+
+ps1 <- prune_taxa(taxa_sums(pseq) > 0, pseq)
+ps1 <- microbiome::transform(ps1, "compositional")
+
+# Compute selected indices
+adiv_args <- setNames(
+  lapply(alpha_indices, function(i) microbiome::alpha(ps1, index = i)),
+  alpha_indices
+)
+adiv <- as.data.frame(adiv_args)
+
+# Add Faith's PD if tree is present
+if (!is.null(phy_tree(ps1, errorIfNULL = FALSE))) {
+  pd_res <- picante::pd(
+    samp         = as.data.frame(phyloseq::otu_table(ps1)),
+    tree         = phyloseq::phy_tree(ps1),
+    include.root = TRUE
+  )
+  adiv$Phylogenetic.PD <- pd_res$PD
+  adiv$Phylogenetic.SR <- pd_res$SR   # removed below
+}
+
+setDT(adiv, keep.rownames = col_block)   # use sample ID column
+
+# Merge with metadata
+ps1.meta <- merge(data.frame(sample_data(ps1)), adiv, by = col_block)
+
+# Drop redundant SR column if present
+if ("Phylogenetic.SR" %in% names(ps1.meta)) {
+  ps1.meta <- ps1.meta %>% select(-Phylogenetic.SR)
+}
+```
+
+## Recode group labels and pivot to long format
+
+```{r prepare-long}
+all_index_cols <- intersect(
+  c(alpha_indices, "Phylogenetic.PD"),
+  names(ps1.meta)
+)
+
+adiv_long <- ps1.meta %>%
+  mutate(
+    # Normalize and recode the grouping variable
+    .ht_raw = .data[[col_color]] |>
+                as.character() |>
+                str_squish() |>
+                str_to_lower() |>
+                str_replace_all("[ _]+", "-"),
+    Group = dplyr::recode(.ht_raw, !!!group_recode),
+    Group = factor(Group, levels = group_levels),
+    # Use pretty facet labels for indices
+    .data[[col_shape]] := factor(
+      .data[[col_shape]],
+      levels = if (exists("timepoint_levels")) timepoint_levels else
+                sort(unique(.data[[col_shape]]))
+    )
+  ) %>%
+  select(-.ht_raw) %>%
+  pivot_longer(
+    cols      = all_of(all_index_cols),
+    names_to  = "Index",
+    values_to = "Value"
+  ) %>%
+  mutate(
+    Index = fct_drop(factor(Index, levels = names(index_labels))),
+    Index = fct_relabel(Index, ~ index_labels[.x] %||% .x),
+    Value = as.numeric(Value)
+  )
+```
+
+## Normality and variance tests
+
+```{r normality-variance}
+normality_results <- adiv_long %>%
+  group_by(Index, .data[[col_shape]], Group) %>%
+  shapiro_test(Value) %>%
+  ungroup()
+
+variance_results <- adiv_long %>%
+  group_by(Index, .data[[col_shape]]) %>%
+  levene_test(Value ~ Group) %>%
+  ungroup()
+
+write.csv(normality_results, "results/alpha_normality.csv",     row.names = FALSE)
+write.csv(variance_results,  "results/alpha_variance_levene.csv", row.names = FALSE)
+
+print(normality_results)
+print(variance_results)
+```
+
+## QQ plots
+
+```{r qq-plots, fig.width=14, fig.height=10}
+ggplot(adiv_long, aes(sample = Value)) +
+  stat_qq() + stat_qq_line() +
+  facet_grid(Index ~ .data[[col_shape]] + Group, scales = "free", switch = "y") +
+  labs(title = "QQ plots of diversity indices",
+       x = "Theoretical quantiles", y = "Sample quantiles") +
+  theme_bw(base_size = 10) +
+  theme(strip.placement = "outside",
+        strip.background = element_rect(fill = "white"))
+```
+
+## Omnibus and pairwise tests (Kruskal–Wallis + Dunn)
+
+```{r omnibus-pairwise}
+omnibus_all <- adiv_long %>%
+  group_by(Index, .data[[col_shape]]) %>%
+  kruskal_test(Value ~ Group) %>%
+  adjust_pvalue(method = "BH") %>%
+  ungroup()
+
+pairwise_all <- adiv_long %>%
+  group_by(Index, .data[[col_shape]]) %>%
+  dunn_test(Value ~ Group, p.adjust.method = "BH") %>%
+  ungroup()
+
+write.csv(omnibus_all,  "results/alpha_omnibus_kruskal.csv",  row.names = FALSE)
+write.csv(pairwise_all, "results/alpha_pairwise_dunn.csv",    row.names = FALSE)
+
+print(omnibus_all)
+print(pairwise_all)
+```
+
+## Alpha diversity figure
+
+```{r alpha-figure, fig.width=210/25.4, fig.height=297/25.4}
+dodge_w <- 0.8
+
+p_alpha <- ggplot(adiv_long,
+                  aes(x     = .data[[col_shape]],
+                      y     = Value,
+                      color = Group,
+                      fill  = Group)) +
+  geom_boxplot(width = 0.7, alpha = 0.45,
+               position    = position_dodge2(width = dodge_w),
+               outlier.shape = NA) +
+  geom_point(aes(group = Group),
+             position = position_jitterdodge(
+               jitter.width  = 0.06, jitter.height = 0,
+               dodge.width   = dodge_w, seed = 1
+             ),
+             size = 0.9, alpha = 0.7) +
+  facet_grid(Index ~ .data[[col_location]], scales = "free_y") +
+  scale_color_manual(values = setNames(group_palette, group_levels), drop = FALSE) +
+  scale_fill_manual(values  = setNames(group_palette, group_levels), drop = FALSE) +
+  scale_x_discrete(drop = FALSE) +
+  guides(fill = guide_legend(override.aes = list(alpha = 0.9))) +
+  labs(x = col_shape, y = NULL, color = "Group", fill = "Group") +
+  theme_bw(base_size = 12) +
+  theme(
+    panel.grid.minor  = element_blank(),
+    axis.text.x       = element_text(angle = 45, hjust = 1),
+    legend.position   = "bottom",
+    strip.background  = element_rect(fill = "grey95")
+  )
+
+ggsave("figures/alpha_diversity.png", p_alpha,
+       width = 210, height = 297, units = "mm", dpi = 300)
+p_alpha
+```
+
+## Mixed-effects model (lme4)
+
+Fits `Value ~ Group × Timepoint + (1 | col_block)` per Location × Index,
+accounting for repeated measurements on the same individual (e.g. the same
+tree across timepoints).
+
+```{r mixed-effects-model}
+fit_alpha_mixed <- function(dat) {
+  f  <- as.formula(paste("Value_t ~ Health * Treatment * Timepoint + (1 |", col_block, ")"))
+  mm <- lmer(f, data = dat, REML = TRUE)
+  aov3       <- anova(mm, type = 3)
+  emm_ht_t   <- emmeans(mm, ~ Health * Treatment | Timepoint)
+  pairs_by_t <- contrast(emm_ht_t,  "pairwise", adjust = "BH")
+  emm_ht     <- emmeans(mm, ~ Health * Treatment)
+  pairs_ht   <- contrast(emm_ht,    "pairwise", adjust = "BH")
+  main_h     <- contrast(emmeans(mm, ~ Health),    "pairwise", adjust = "BH")
+  main_t     <- contrast(emmeans(mm, ~ Treatment), "pairwise", adjust = "BH")
+  list(aov3       = aov3,
+       emm_ht_t   = as.data.frame(emm_ht_t),
+       pairs_by_t = as.data.frame(pairs_by_t),
+       pairs_ht   = as.data.frame(pairs_ht),
+       main_h     = as.data.frame(main_h),
+       main_t     = as.data.frame(main_t))
+}
+
+transform_alpha <- function(df, idx) {
+  if (idx %in% log1p_indices) mutate(df, Value_t = log1p(Value))
+  else                        mutate(df, Value_t = Value)
+}
+
+# Derive Health and Treatment from the combined grouping variable if needed
+alpha_df <- adiv_long %>%
+  mutate(
+    .ht = tolower(as.character(Group)) %>%
+          str_replace_all("\\s*•\\s*|[_/\\-]+", " ") %>% str_squish(),
+    Health    = case_when(str_detect(.ht, "symptomatic") & !str_detect(.ht, "non") ~ "Symptomatic",
+                          str_detect(.ht, "non-symptomatic") | str_detect(.ht, "non symptomatic") ~ "Non-symptomatic",
+                          TRUE ~ NA_character_),
+    Treatment = case_when(str_detect(.ht, "control") ~ "control",
+                          str_detect(.ht, "mulch")   ~ "mulch",
+                          TRUE ~ NA_character_),
+    Health    = factor(Health),
+    Treatment = factor(Treatment),
+    Oak       = factor(.data[[col_block]])
+  ) %>% select(-.ht)
+
+res <- alpha_df %>%
+  group_by(.data[[col_location]], Index) %>%
+  nest() %>%
+  mutate(
+    data_t = map2(data, Index, ~ transform_alpha(.x, as.character(.y))),
+    fit    = map(data_t, ~ tryCatch(fit_alpha_mixed(.x), error = function(e) NULL)),
+    aov        = map(fit, ~ if (is.null(.x)) tibble() else
+                       as.data.frame(.x$aov3) %>% rownames_to_column("term")),
+    pairs_by_t = map(fit, ~ if (is.null(.x)) tibble() else .x$pairs_by_t),
+    pairs_ht   = map(fit, ~ if (is.null(.x)) tibble() else .x$pairs_ht),
+    main_h     = map(fit, ~ if (is.null(.x)) tibble() else .x$main_h),
+    main_t     = map(fit, ~ if (is.null(.x)) tibble() else .x$main_t)
+  ) %>%
+  select(-data, -data_t, -fit) %>%
+  ungroup()
+
+write_csv(res %>% select(.data[[col_location]], Index, aov)        %>% unnest(aov),
+          "results/alpha_mixed_anova_typeIII.csv")
+write_csv(res %>% select(.data[[col_location]], Index, pairs_by_t) %>% unnest(pairs_by_t),
+          "results/alpha_pairs_by_timepoint.csv")
+write_csv(res %>% select(.data[[col_location]], Index, pairs_ht)   %>% unnest(pairs_ht),
+          "results/alpha_pairs_health_treatment.csv")
+write_csv(res %>% select(.data[[col_location]], Index, main_h)     %>% unnest(main_h),
+          "results/alpha_pairs_health_main.csv")
+write_csv(res %>% select(.data[[col_location]], Index, main_t)     %>% unnest(main_t),
+          "results/alpha_pairs_treatment_main.csv")
+
+# Quick view of significant pairwise differences
+sig_pairs <- res %>%
+  select(.data[[col_location]], Index, pairs_by_t) %>%
+  unnest(pairs_by_t) %>%
+  filter(p.value < 0.05) %>%
+  arrange(.data[[col_location]], Index, Timepoint, p.value)
+
+print(sig_pairs, n = 30)
+```

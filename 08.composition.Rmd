@@ -1,0 +1,172 @@
+---
+title: "Taxonomic Composition Bar Plots"
+output: html_document
+date: "2025-06-11"
+author: "Vanja Milenkovic"
+---
+
+> **Prerequisite:** Run `03.phyloseq.Rmd` first to generate `pseq.rds`.
+
+Stacked bar plots showing mean relative abundance at Phylum and Family
+level, stratified by treatment group, timepoint, and location.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## ── USER CONFIGURATION ────────────────────────────────────────────────────────
+
+```{r user-config}
+library(here)
+
+file_pseq_rds <- here("pseq.rds")
+
+# ── Metadata column names ─────────────────────────────────────────────────────
+col_color    <- "Health_Treatment"
+col_shape    <- "Timepoint"
+col_location <- "Location"
+
+# ── Taxonomic levels to plot ──────────────────────────────────────────────────
+tax_levels <- c("Phylum", "Family")   # plots are produced for each level
+
+# ── Number of top taxa per level ─────────────────────────────────────────────
+n_top_taxa <- 25
+
+# ── Minimum prevalence for microViz filtering ─────────────────────────────────
+min_prevalence <- 50   # minimum number of samples a taxon must appear in
+
+# ── Group levels and pretty labels ────────────────────────────────────────────
+group_levels <- c("Non-symptomatic control", "Non-symptomatic mulch",
+                  "Symptomatic control",     "Symptomatic mulch")
+
+group_recode <- c(
+  "healthy-control"  = "Non-symptomatic control",
+  "healthy-mulch"    = "Non-symptomatic mulch",
+  "diseased-control" = "Symptomatic control",
+  "diseased-mulch"   = "Symptomatic mulch"
+)
+```
+
+---
+
+## Load packages
+
+```{r load-packages}
+library(phyloseq)
+library(microViz)
+library(microbiome)
+library(ggplot2)
+library(patchwork)
+library(dplyr)
+library(tidyr)
+library(forcats)
+library(stringr)
+library(viridis)
+library(here)
+```
+
+## Load and prepare data
+
+```{r load-data}
+pseq <- readRDS(file_pseq_rds)
+
+# Normalise and recode col_color
+ht_raw <- sample_data(pseq)[[col_color]] |>
+  as.character() |> str_squish() |> str_to_lower() |>
+  str_replace_all("[ _]+", "-")
+ht_new <- dplyr::recode(ht_raw, !!!group_recode)
+ht_new <- ifelse(is.na(ht_new), as.character(sample_data(pseq)[[col_color]]), ht_new)
+sample_data(pseq)[[col_color]] <- factor(ht_new, levels = group_levels)
+```
+
+## microViz exploratory bar plots
+
+Quick visual exploration before producing the publication figure.
+
+```{r microviz-barplots}
+pseq_filt <- pseq %>%
+  tax_filter(min_prevalence = min_prevalence) %>%
+  tax_fix() %>%
+  phyloseq_validate()
+
+for (tax_level in tax_levels) {
+  p <- pseq_filt %>%
+    comp_barplot(
+      tax_level           = tax_level,
+      facet_by            = col_color,
+      label               = NULL,
+      n_taxa              = n_top_taxa,
+      other_name          = "Other",
+      order_with_all_taxa = TRUE,
+      tax_order           = prev,
+      merge_other         = TRUE,
+      bar_width           = 0.7,
+      bar_outline_colour  = "grey5"
+    ) +
+    coord_flip() +
+    ggtitle(paste("Composition by", tax_level))
+  print(p)
+}
+```
+
+## Publication figure — Phylum and Family faceted by location × timepoint
+
+```{r publication-figure}
+make_composition_plot <- function(ps, tax_level, n_top) {
+  # Agglomerate and compute relative abundance
+  ps_rel <- ps %>%
+    tax_filter(min_prevalence = min_prevalence) %>%
+    tax_fix(unknowns = "Incertae Sedis") %>%
+    tax_glom(taxrank = tax_level) %>%
+    transform_sample_counts(function(x) x / sum(x))
+
+  df <- psmelt(ps_rel) %>%
+    as_tibble() %>%
+    select(Sample, all_of(c(col_location, col_shape, col_color)),
+           all_of(tax_level), Abundance)
+
+  # Identify top N taxa by mean abundance
+  top_taxa <- df %>%
+    group_by(.data[[tax_level]]) %>%
+    summarise(meanAb = mean(Abundance), .groups = "drop") %>%
+    arrange(desc(meanAb)) %>%
+    slice_head(n = n_top) %>%
+    pull(.data[[tax_level]])
+
+  # Mean abundance per group
+  df_grouped <- df %>%
+    filter(.data[[tax_level]] %in% top_taxa) %>%
+    group_by(.data[[col_shape]], .data[[col_color]],
+             .data[[col_location]], .data[[tax_level]]) %>%
+    summarise(Abundance = mean(Abundance), .groups = "drop")
+
+  ggplot(df_grouped,
+         aes(x    = .data[[col_color]],
+             y    = Abundance,
+             fill = .data[[tax_level]])) +
+    geom_col(width = 0.7, color = "grey5") +
+    facet_grid(reformulate(col_shape, col_location), scales = "free_x") +
+    scale_fill_viridis_d(option = "turbo") +
+    labs(x = NULL, y = "Mean relative abundance", fill = tax_level) +
+    theme_bw(base_size = 14) +
+    theme(
+      axis.text.x      = element_text(angle = 45, hjust = 1),
+      strip.background = element_blank(),
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+}
+
+plots <- lapply(tax_levels, function(tl) make_composition_plot(pseq, tl, n_top_taxa))
+names(plots) <- tax_levels
+```
+
+```{r display-figure, fig.width=297/25.4, fig.height=420/25.4}
+combined_plot <- Reduce(`/`, plots) +
+  plot_layout(ncol = 1, heights = rep(1, length(plots)))
+
+dir.create("graphs", showWarnings = FALSE)
+ggsave("graphs/composition_phylum_family.png", combined_plot,
+       width = 297, height = 420, units = "mm", dpi = 300)
+print(combined_plot)
+```

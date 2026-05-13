@@ -1,0 +1,140 @@
+---
+title: "Rarefaction Analysis"
+output: html_document
+date: "2025-07-04"
+author: "Vanja Milenkovic"
+---
+
+> **Prerequisite:** Run `03.phyloseq.Rmd` first to generate `pseq.rds`.
+>
+> This script assesses sequencing depth adequacy before downstream analyses:
+> rarefaction curves, Good's coverage, and slope at the chosen rarefaction
+> depth. Use the outputs to justify your chosen rarefaction depth in your
+> Methods section.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## ── USER CONFIGURATION ────────────────────────────────────────────────────────
+
+```{r user-config}
+library(here)
+
+file_pseq_rds    <- here("pseq.rds")   # phyloseq object from 03.phyloseq.Rmd
+
+# Rarefaction depth — set after inspecting the curve and sample depth summary.
+# A common choice is the minimum sample depth or a value that retains ≥ 90% of samples.
+rarefaction_depth <- 10000    # ← EDIT to your chosen depth
+
+# Step size for rarefaction curve (smaller = smoother, slower)
+rare_step <- 500
+
+# Random seed for reproducibility
+rare_seed <- 42
+```
+
+---
+
+## Load packages
+
+```{r load-packages}
+library(phyloseq)
+library(vegan)
+library(dplyr)
+library(here)
+```
+
+## Load phyloseq object
+
+```{r load-pseq}
+pseq <- readRDS(file_pseq_rds)
+pseq
+```
+
+## Sequencing depth summary
+
+Report the median ± SD and range in your Methods section.
+
+```{r depth-summary}
+depths <- sample_sums(pseq)
+cat("Sequencing depth summary:\n")
+print(summary(depths))
+cat("SD:", round(sd(depths)), "\n")
+cat("\nSamples below rarefaction depth (", rarefaction_depth, "):",
+    sum(depths < rarefaction_depth), "\n")
+```
+
+## Rarefaction curves
+
+Curves should plateau before the chosen rarefaction depth. The vertical
+dashed line marks your chosen cutoff.
+
+```{r rarefaction-curves, fig.width=10, fig.height=6}
+otu_mat <- as(otu_table(pseq), "matrix")
+if (taxa_are_rows(pseq)) otu_mat <- t(otu_mat)
+
+rarecurve(
+  otu_mat,
+  sample = min(rowSums(otu_mat)),
+  step   = rare_step,
+  col    = rainbow(nrow(otu_mat)),
+  label  = FALSE,
+  main   = "Rarefaction curves"
+)
+abline(v = rarefaction_depth, lty = 2, col = "black", lwd = 1.5)
+legend("bottomright", legend = paste("Rarefaction depth:", rarefaction_depth),
+       lty = 2, bty = "n")
+```
+
+## Slope at rarefaction depth
+
+A near-zero slope confirms that additional sequencing would add few new ASVs.
+Report the mean slope in your Methods (e.g. "mean = 0.02 ASVs per read").
+
+```{r slope-at-depth}
+get_slope <- function(counts, cutoff = rarefaction_depth, step = rare_step) {
+  depths_seq <- seq(step, sum(counts), by = step)
+  rich       <- sapply(depths_seq, function(d) rarefy(counts, d))
+  idx        <- which.min(abs(depths_seq - cutoff))
+  # guard against boundary
+  if (idx <= 1 || idx >= length(depths_seq)) return(NA_real_)
+  (rich[idx + 1] - rich[idx - 1]) / (depths_seq[idx + 1] - depths_seq[idx - 1])
+}
+
+slopes <- apply(otu_mat, 1, get_slope)
+cat("Slope at rarefaction depth", rarefaction_depth, ":\n")
+print(summary(slopes))
+```
+
+## Good's coverage
+
+Good's coverage = 1 − (singletons / total reads). Values ≥ 0.95 indicate
+adequate sampling depth. Report minimum, mean, and range.
+
+```{r goods-coverage}
+singletons <- apply(otu_mat, 1, function(x) sum(x == 1))
+N          <- rowSums(otu_mat)
+goods_cov  <- 1 - (singletons / N)
+
+cat("Good's coverage summary:\n")
+print(summary(goods_cov))
+```
+
+## Rarefy
+
+```{r rarefy}
+physeq_rarefied <- rarefy_even_depth(
+  pseq,
+  sample.size = rarefaction_depth,
+  rngseed     = rare_seed,
+  verbose     = TRUE
+)
+
+cat("\nSamples retained after rarefaction:", nsamples(physeq_rarefied),
+    "of", nsamples(pseq), "\n")
+cat("ASVs retained:", ntaxa(physeq_rarefied), "of", ntaxa(pseq), "\n")
+
+# Save rarefied object if needed downstream
+# saveRDS(physeq_rarefied, here("pseq_rarefied.rds"))
+```

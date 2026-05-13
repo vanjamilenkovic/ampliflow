@@ -1,0 +1,223 @@
+---
+title: "Build Phyloseq Object"
+output: html_document
+date: "2025-06-06"
+author: "Vanja Milenkovic"
+---
+
+> **Run this script second** (after `01.DADA2_16S.Rmd` or `02.DADA2_ITS.Rmd`).
+> It builds the phyloseq object, removes contaminant taxa, integrates the
+> phylogenetic tree, and saves `pseq` as an `.rds` file for all downstream
+> scripts (04–09).
+>
+> The phylogenetic tree is built externally using MAFFT + FastTree — see
+> `tree.sh` and the instructions below.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## ── USER CONFIGURATION ────────────────────────────────────────────────────────
+
+Edit this block once. All downstream scripts load `pseq` from `file_pseq_rds`
+and read the configuration variables defined here.
+
+```{r user-config}
+library(here)
+
+# ── Input files ───────────────────────────────────────────────────────────────
+file_metadata  <- here("metadata.csv")           # sample metadata CSV ← EDIT
+file_asv_table <- here("filtered/ASV_table.csv") # DADA2 ASV table    ← EDIT
+file_tax_table <- here("filtered/tax_table.csv") # DADA2 tax table    ← EDIT
+file_tree      <- here("filtered/phylo.nwk")     # Newick tree file   ← EDIT
+
+# ── Output ────────────────────────────────────────────────────────────────────
+file_pseq_rds  <- here("pseq.rds")   # downstream scripts load this
+
+# ── Column names ──────────────────────────────────────────────────────────────
+col_sample_id  <- "Sample_name"   # sample ID column in metadata (becomes row names)
+col_tax_rowid  <- "X"             # row ID column in tax_table CSV (from write.csv)
+
+# ── Contaminant taxa to remove ────────────────────────────────────────────────
+# Rows with these values in Order or Family will be dropped.
+# Set to NULL to skip filtering (e.g. for ITS data where these don't apply).
+filter_order  <- "Chloroplast"   # NULL to skip
+filter_family <- "Mitochondria"  # NULL to skip
+
+# ── Metadata variables ────────────────────────────────────────────────────────
+col_color    <- "Health_Treatment"  # primary grouping variable → colour in plots
+col_shape    <- "Timepoint"         # secondary grouping variable → shape in plots
+col_location <- "Location"          # spatial grouping (used in multi-site analyses)
+col_block    <- "Oak"               # blocking / random-effects variable
+
+# ── Timepoint factor ordering (set to NULL for default ordering) ──────────────
+timepoint_levels <- c("May-22", "Sep-22", "May-23", "Sep-23", "May-24")
+# timepoint_levels <- NULL  # ← uncomment to use default alphabetical order
+
+# ── Metadata variables for PERMANOVA ─────────────────────────────────────────
+col_stat_vars <- c("Health", "Treatment", "Timepoint")
+
+# PERMANOVA formulas — update formula_best after inspecting full_model in 07
+formula_full <- "~ Location + Timepoint + Health + Treatment +
+                   Location:Health + Location:Treatment + Location:Timepoint +
+                   Health:Treatment + Treatment:Timepoint + Location:Health:Treatment"
+
+formula_best <- "~ Health + Treatment + Timepoint + Health:Treatment"
+
+formula_rda  <- "~ Health + Treatment + Timepoint + Health:Treatment"
+
+# ── DESeq2 settings (script 09) ───────────────────────────────────────────────
+col_deseq_group  <- "Health_Treatment"   # grouping factor for DESeq2
+deseq_reference  <- "healthy-control"    # reference level (denominator in contrasts)
+deseq_contrasts  <- c("healthy-mulch", "diseased-control", "diseased-mulch")  # numerators
+# Group labels for pretty-printing in volcano plots:
+deseq_label_map  <- c(
+  "healthy-control"  = "Non-symptomatic control",
+  "healthy-mulch"    = "Non-symptomatic mulch",
+  "diseased-control" = "Symptomatic control",
+  "diseased-mulch"   = "Symptomatic mulch"
+)
+
+# ── Alpha diversity indices to compute (script 05) ────────────────────────────
+alpha_indices <- c("observed", "diversity_shannon",
+                   "dominance_simpson", "evenness_pielou")
+# Phylogenetic diversity (Faith's PD) is always added when a tree is present.
+
+# ── Beta diversity distances to use (scripts 06, 07) ─────────────────────────
+# Remove "unifrac" / "wunifrac" if no tree is available.
+beta_distances <- c("bray", "unifrac", "wunifrac")
+```
+
+---
+
+## Load packages
+
+```{r load-packages}
+library(phyloseq)
+library(ape)
+library(data.table)
+library(dplyr)
+library(phytools)
+library(Biostrings)
+library(here)
+```
+
+## Load input files
+
+```{r load-data}
+# Metadata
+dataset           <- read.csv(file_metadata)
+rownames(dataset) <- dataset[[col_sample_id]]
+dataset[]         <- lapply(dataset, as.factor)
+
+# Taxonomy table
+taxa <- read.csv(file_tax_table) %>%
+  tibble::column_to_rownames(col_tax_rowid) %>%
+  as.matrix()
+
+# ASV table (samples in rows, ASVs in columns)
+seqtab.nochim <- fread(file_asv_table) %>%
+  tibble::column_to_rownames("V1")
+```
+
+## Build phyloseq object
+
+```{r build-phyloseq}
+ps <- phyloseq(
+  otu_table(seqtab.nochim, taxa_are_rows = FALSE),
+  sample_data(dataset),
+  tax_table(taxa)
+)
+
+# Store DNA sequences as reference sequences and give ASVs short IDs
+dna            <- Biostrings::DNAStringSet(taxa_names(ps))
+names(dna)     <- taxa_names(ps)
+ps             <- merge_phyloseq(ps, dna)
+taxa_names(ps) <- paste0("ASV", seq(ntaxa(ps)))   # rename ASV1, ASV2, …
+
+ps
+```
+
+## Remove contaminant taxa
+
+```{r remove-contaminants}
+ps.clean <- ps
+
+if (!is.null(filter_order)) {
+  ps.clean <- subset_taxa(ps.clean, Order != filter_order)
+  message("Removed Order == ", filter_order, ": ",
+          ntaxa(ps) - ntaxa(ps.clean), " taxa dropped")
+}
+
+if (!is.null(filter_family)) {
+  n_before <- ntaxa(ps.clean)
+  ps.clean <- subset_taxa(ps.clean, Family != filter_family)
+  message("Removed Family == ", filter_family, ": ",
+          n_before - ntaxa(ps.clean), " taxa dropped")
+}
+
+message("Retained: ", ntaxa(ps.clean), " of ", ntaxa(ps), " ASVs")
+```
+
+## Order timepoint factor
+
+```{r order-timepoint}
+if (!is.null(timepoint_levels)) {
+  sample_data(ps.clean)[[col_shape]] <- factor(
+    sample_data(ps.clean)[[col_shape]],
+    levels = timepoint_levels
+  )
+  message("Timepoint levels set: ", paste(timepoint_levels, collapse = " > "))
+}
+```
+
+## Build phylogenetic tree
+
+The tree is built externally (MAFFT alignment → FastTree). Run `tree.sh` on
+your HPC cluster after this script has saved the ASV FASTA file.
+
+**Steps:**
+1. This script writes `abundance_ASVs.fasta` to the `filtered/` folder.
+2. Run `tree.sh` to produce the `.nwk` tree file.
+3. Re-run the chunk below to load the tree and save the final `pseq.rds`.
+
+```{r export-fasta-for-tree}
+# Write (or re-write) the FASTA used as input to tree.sh
+if (!is.null(refseq(ps.clean))) {
+  asv_fasta <- refseq(ps.clean)
+} else {
+  asv_fasta        <- DNAStringSet(taxa_names(ps.clean))
+  names(asv_fasta) <- taxa_names(ps.clean)
+}
+writeXStringSet(asv_fasta,
+                filepath = here("filtered", "abundance_ASVs.fasta"),
+                format   = "fasta")
+message("FASTA written. Now run tree.sh, then re-run the chunk below.")
+```
+
+```{r add-tree}
+if (file.exists(file_tree)) {
+  tree        <- read.tree(file_tree)
+  tree_rooted <- midpoint.root(tree)   # midpoint rooting required for Faith's PD
+  message("Tree rooted: ", is.rooted(tree_rooted))
+  ps.clean    <- merge_phyloseq(ps.clean, phy_tree(tree_rooted))
+} else {
+  warning("Tree file not found: ", file_tree,
+          "\nRun tree.sh first, then re-run this chunk.")
+}
+```
+
+## Assign `pseq` and save
+
+```{r save-pseq}
+pseq <- ps.clean
+
+# Save as RDS — all downstream scripts load this file
+saveRDS(pseq, file_pseq_rds)
+message("pseq saved to: ", file_pseq_rds)
+
+# Clean up intermediate objects
+rm(dataset, dna, ps, seqtab.nochim, taxa)
+
+pseq
+```
