@@ -34,56 +34,69 @@ file_tree      <- here("filtered/phylo.nwk")     # Newick tree file   ← EDIT
 # ── Output ────────────────────────────────────────────────────────────────────
 file_pseq_rds  <- here("pseq.rds")   # downstream scripts load this
 
-# ── Column names ──────────────────────────────────────────────────────────────
-col_sample_id  <- "Sample_name"   # sample ID column in metadata (becomes row names)
-col_tax_rowid  <- "X"             # row ID column in tax_table CSV (from write.csv)
+# ── Column names in your metadata file ────────────────────────────────────────
+col_sample_id  <- "SampleID"    # column whose values become sample names      ← EDIT
+col_tax_rowid  <- "X"           # row-ID column in the taxonomy CSV (write.csv default)
 
 # ── Contaminant taxa to remove ────────────────────────────────────────────────
-# Rows with these values in Order or Family will be dropped.
-# Set to NULL to skip filtering (e.g. for ITS data where these don't apply).
-filter_order  <- "Chloroplast"   # NULL to skip
-filter_family <- "Mitochondria"  # NULL to skip
+# Rows matching these values in Order or Family will be dropped.
+# Set to NULL to skip (e.g. for ITS data where these don't apply).
+filter_order  <- "Chloroplast"   # NULL to skip  ← EDIT
+filter_family <- "Mitochondria"  # NULL to skip  ← EDIT
 
-# ── Metadata variables ────────────────────────────────────────────────────────
-col_color    <- "Health_Treatment"  # primary grouping variable → colour in plots
-col_shape    <- "Timepoint"         # secondary grouping variable → shape in plots
-col_location <- "Location"          # spatial grouping (used in multi-site analyses)
-col_block    <- "Oak"               # blocking / random-effects variable
+# ── Metadata column names ─────────────────────────────────────────────────────
+# These must match column headers in your metadata file exactly.
+col_color    <- "Group"        # primary grouping variable (treatment, condition…)     ← EDIT
+col_shape    <- "Timepoint"    # secondary variable for shape / facets in plots        ← EDIT
+col_location <- "Location"     # spatial grouping (site, compartment, tissue…)        ← EDIT
+col_block    <- "Individual"   # blocking / random-effects variable (plant, patient…) ← EDIT
 
-# ── Timepoint factor ordering (set to NULL for default ordering) ──────────────
-timepoint_levels <- c("May-22", "Sep-22", "May-23", "Sep-23", "May-24")
-# timepoint_levels <- NULL  # ← uncomment to use default alphabetical order
+# ── Timepoint factor ordering ─────────────────────────────────────────────────
+# Supply levels in display order, or set NULL for alphabetical ordering.
+timepoint_levels <- NULL   # ← EDIT  e.g. c("T0", "T1", "T2", "T3")
 
-# ── Metadata variables for PERMANOVA ─────────────────────────────────────────
-col_stat_vars <- c("Health", "Treatment", "Timepoint")
+# ── Group factor levels, colours, and display labels ─────────────────────────
+# group_levels: unique values of col_color in the order you want them plotted.
+group_levels  <- c("Control", "Treatment A", "Treatment B")   # ← EDIT
 
-# PERMANOVA formulas — update formula_best after inspecting full_model in 07
-formula_full <- "~ Location + Timepoint + Health + Treatment +
-                   Location:Health + Location:Treatment + Location:Timepoint +
-                   Health:Treatment + Treatment:Timepoint + Location:Health:Treatment"
+# group_palette: one hex colour per group, same order as group_levels.
+group_palette <- c("#1b9e77", "#d95f02", "#7570b3")           # ← EDIT
 
-formula_best <- "~ Health + Treatment + Timepoint + Health:Treatment"
+# group_recode: optional rename of raw metadata values → pretty display labels.
+# Keys = raw values in col_color; values = labels used in figures.
+# Set to c() if no renaming is needed.
+group_recode  <- c(
+  "ctrl"        = "Control",
+  "treatment_a" = "Treatment A",
+  "treatment_b" = "Treatment B"
+)   # ← EDIT or set to c()
 
-formula_rda  <- "~ Health + Treatment + Timepoint + Health:Treatment"
+# ── PERMANOVA settings (script 07) ───────────────────────────────────────────
+# Column names to test as predictors — usually your main experimental factors.
+col_stat_vars <- c("Group", "Timepoint")   # ← EDIT
+
+# Full and best models — update formula_best after inspecting full_model output.
+formula_full <- "~ Location + Timepoint + Group + Location:Group + Group:Timepoint"   # ← EDIT
+formula_best <- "~ Group + Timepoint + Group:Timepoint"                               # ← EDIT
+formula_rda  <- "~ Group + Timepoint"                                                 # ← EDIT
 
 # ── DESeq2 settings (script 09) ───────────────────────────────────────────────
-col_deseq_group  <- "Health_Treatment"   # grouping factor for DESeq2
-deseq_reference  <- "healthy-control"    # reference level (denominator in contrasts)
-deseq_contrasts  <- c("healthy-mulch", "diseased-control", "diseased-mulch")  # numerators
-# Group labels for pretty-printing in volcano plots:
-deseq_label_map  <- c(
-  "healthy-control"  = "Non-symptomatic control",
-  "healthy-mulch"    = "Non-symptomatic mulch",
-  "diseased-control" = "Symptomatic control",
-  "diseased-mulch"   = "Symptomatic mulch"
-)
+col_deseq_group <- "Group"          # grouping column for DESeq2 (often same as col_color) ← EDIT
+deseq_reference <- "Control"        # reference level (denominator in fold-change)         ← EDIT
+deseq_contrasts <- c("Treatment A", "Treatment B")   # groups to compare vs reference      ← EDIT
+# Map raw group names → pretty labels for volcano titles (set to c() if unneeded):
+deseq_label_map <- c(
+  "ctrl"        = "Control",
+  "treatment_a" = "Treatment A",
+  "treatment_b" = "Treatment B"
+)   # ← EDIT or set to c()
 
 # ── Alpha diversity indices to compute (script 05) ────────────────────────────
 alpha_indices <- c("observed", "diversity_shannon",
                    "dominance_simpson", "evenness_pielou")
-# Phylogenetic diversity (Faith's PD) is always added when a tree is present.
+# Faith's PD is added automatically when a phylogenetic tree is present.
 
-# ── Beta diversity distances to use (scripts 06, 07) ─────────────────────────
+# ── Beta diversity distances (scripts 06, 07) ────────────────────────────────
 # Remove "unifrac" / "wunifrac" if no tree is available.
 beta_distances <- c("bray", "unifrac", "wunifrac")
 ```

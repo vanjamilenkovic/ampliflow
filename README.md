@@ -118,17 +118,18 @@ most likely to need to change are:
 | Variable | Where set | Purpose |
 |----------|-----------|---------|
 | `file_pseq_rds` | Every script | Path to `pseq.rds` (default: `here("pseq.rds")`) |
-| `col_color` / `col_group` | `03`, `05`–`09` | Metadata column used as the primary grouping variable |
-| `col_shape` / `col_timepoint` | `03`, `05`–`09` | Timepoint or secondary grouping column |
-| `col_location` | `03`, `05`–`09` | Spatial grouping column (used for per-location faceting) |
-| `col_block` | `03`, `05`, `07` | Blocking variable for repeated-measures models (e.g. individual ID) |
-| `group_levels` | `03`, `05`–`08` | Ordered factor levels for the grouping variable |
-| `group_palette` | `03`, `05`–`06` | Named colour vector matching `group_levels` |
-| `group_recode` | `03`, `05`–`08` | Named character vector mapping raw metadata values to display labels |
-| `deseq_reference` | `09` | Reference group for DESeq2 contrasts |
-| `deseq_contrasts` | `09` | Treatment groups to compare against the reference |
-| `formula_full` / `formula_best` | `07` | PERMANOVA formulas (update after inspecting full model) |
-| `rarefaction_depth` | `04` | Rarefaction depth (set after inspecting rarefaction curves) |
+| `col_sample_id` | `03` | Column in your metadata CSV whose values become sample names |
+| `col_color` / `col_group` | `03`, `05`–`09` | Metadata column used as the primary grouping variable (e.g. `"Group"`, `"Treatment"`) |
+| `col_shape` / `col_timepoint` | `03`, `05`–`09` | Timepoint or secondary grouping column (e.g. `"Timepoint"`, `"Week"`) |
+| `col_location` | `03`, `05`–`09` | Spatial grouping column (e.g. `"Site"`, `"Compartment"`) — used for per-location faceting |
+| `col_block` | `03`, `05`, `07` | Blocking / random-effects variable for repeated-measures models (e.g. `"Individual"`, `"PlantID"`) |
+| `group_levels` | `03`, `05`–`08` | Unique values of `col_color` in the order you want them displayed |
+| `group_palette` | `03`, `05`–`06` | One hex colour per group, same order as `group_levels` |
+| `group_recode` | `03`, `05`–`09` | Named vector mapping raw metadata values to display labels — set to `c()` if not needed |
+| `deseq_reference` | `09` | Reference group (denominator) for DESeq2 fold-change calculation |
+| `deseq_contrasts` | `09` | Groups to compare against `deseq_reference` |
+| `formula_full` / `formula_best` | `03`, `07` | PERMANOVA formulas using your own column names — update `formula_best` after inspecting `formula_full` output |
+| `rarefaction_depth` | `04` | Rarefaction depth — set after inspecting the rarefaction curves |
 | `n_perm` | `07` | Number of PERMANOVA permutations (999 for exploration, 9999 for publication) |
 
 ---

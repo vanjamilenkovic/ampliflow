@@ -29,19 +29,19 @@ library(here)
 file_pseq_rds <- here("pseq.rds")
 
 # ── Metadata column names ─────────────────────────────────────────────────────
-col_stat_vars <- c("Health", "Treatment", "Timepoint")   # main effects to test
-col_block     <- "Oak"           # blocking variable (strata in adonis2)
-col_location  <- "Location"      # variable for per-location subsetting
+# Must match column headers in your metadata file (and the values in 03.phyloseq.Rmd).
+col_stat_vars <- c("Group", "Timepoint")   # main effects to test as predictors ← EDIT
+col_block     <- "Individual"              # blocking variable (strata in adonis2) ← EDIT
+col_location  <- "Location"               # variable for per-location subsetting  ← EDIT
 
 # ── PERMANOVA formulas ────────────────────────────────────────────────────────
-# Update formula_best after inspecting full_model results.
-formula_full <- "~ Location + Timepoint + Health + Treatment +
-                   Location:Health + Location:Treatment + Location:Timepoint +
-                   Health:Treatment + Treatment:Timepoint + Location:Health:Treatment"
+# Use column names from col_stat_vars and col_location.
+# Inspect full_model output first, then simplify to formula_best.
+formula_full <- "~ Location + Timepoint + Group + Location:Group + Group:Timepoint"   # ← EDIT
+formula_best <- "~ Group + Timepoint + Group:Timepoint"                               # ← EDIT
 
-formula_best <- "~ Health + Treatment + Timepoint + Health:Treatment"
-
-# ── Distances for per-location analysis ──────────────────────────────────────
+# ── Distances for per-location analysis ───────────────────────────────────────
+# Remove "unifrac" / "wunifrac" if no phylogenetic tree is in your pseq object.
 beta_distances <- c("bray", "unifrac", "wunifrac")
 
 # ── Number of permutations ────────────────────────────────────────────────────

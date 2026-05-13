@@ -25,24 +25,26 @@ library(here)
 file_pseq_rds <- here("pseq.rds")
 
 # ── Metadata column names ─────────────────────────────────────────────────────
-col_group     <- "Health_Treatment"   # grouping variable for DESeq2 design
-col_timepoint <- "Timepoint"          # used for per-timepoint subsetting
-col_location  <- "Location"           # used for per-location subsetting
+# Must match column headers in your metadata file (and the values in 03.phyloseq.Rmd).
+col_group     <- "Group"        # grouping variable for the DESeq2 design formula ← EDIT
+col_timepoint <- "Timepoint"    # used for per-timepoint subsetting               ← EDIT
+col_location  <- "Location"     # used for per-location subsetting                ← EDIT
 
 # ── DESeq2 contrasts ──────────────────────────────────────────────────────────
-# Reference group (denominator in fold-change calculation).
-deseq_reference <- "healthy-control"
+# deseq_reference: the reference group (denominator in fold-change calculation).
+deseq_reference <- "Control"                           # ← EDIT
 
-# Groups to compare against the reference (numerators).
-deseq_contrasts <- c("healthy-mulch", "diseased-control", "diseased-mulch")
+# deseq_contrasts: groups to compare against the reference (numerators).
+deseq_contrasts <- c("Treatment A", "Treatment B")     # ← EDIT
 
 # ── Pretty labels for volcano plot titles ─────────────────────────────────────
+# Map raw group values → display labels used in plot titles.
+# Set to c() if no renaming is needed.
 deseq_label_map <- c(
-  "healthy-control"  = "Non-symptomatic control",
-  "healthy-mulch"    = "Non-symptomatic mulch",
-  "diseased-control" = "Symptomatic control",
-  "diseased-mulch"   = "Symptomatic mulch"
-)
+  "ctrl"        = "Control",
+  "treatment_a" = "Treatment A",
+  "treatment_b" = "Treatment B"
+)   # ← EDIT or set to c()
 
 # ── Significance thresholds ───────────────────────────────────────────────────
 alpha_cutoff <- 0.05   # FDR threshold
@@ -51,8 +53,9 @@ fc_cutoff    <- 1      # |log2FC| threshold for volcano colouring
 # ── Heatmap settings ──────────────────────────────────────────────────────────
 n_top_heatmap <- 25    # top N ASVs by maximum |log2FC| across all contrasts
 
-# ── Timepoint order (set to NULL to use alphabetical order) ───────────────────
-timepoint_levels <- NULL   # e.g. c("May-22", "Sep-22", "May-23", "Sep-23")
+# ── Timepoint order ───────────────────────────────────────────────────────────
+# Supply levels in display order, or set NULL for alphabetical ordering.
+timepoint_levels <- NULL   # ← EDIT  e.g. c("T0", "T1", "T2", "T3")
 ```
 
 ---

@@ -26,11 +26,11 @@ library(here)
 file_pseq_rds <- here("pseq.rds")
 
 # ── Metadata column names ─────────────────────────────────────────────────────
-# These should match the values set in 03.phyloseq.Rmd.
-col_color    <- "Health_Treatment"   # primary grouping (x-axis / fill)
-col_shape    <- "Timepoint"          # time variable (facet / x-axis)
-col_location <- "Location"           # spatial grouping (outer facet)
-col_block    <- "Oak"                # blocking variable for mixed model
+# Must match column headers in your metadata file (and the values in 03.phyloseq.Rmd).
+col_color    <- "Group"        # primary grouping variable (x-axis / fill)          ← EDIT
+col_shape    <- "Timepoint"    # secondary variable (x-axis or facet)               ← EDIT
+col_location <- "Location"     # spatial grouping (outer facet)                     ← EDIT
+col_block    <- "Individual"   # blocking variable for the mixed-effects model       ← EDIT
 
 # ── Alpha diversity indices ────────────────────────────────────────────────────
 # Any combination of: "observed", "diversity_shannon", "dominance_simpson",
@@ -38,7 +38,7 @@ col_block    <- "Oak"                # blocking variable for mixed model
 alpha_indices <- c("observed", "diversity_shannon",
                    "dominance_simpson", "evenness_pielou")
 
-# ── Pretty labels for index facets ───────────────────────────────────────────
+# ── Pretty labels for index facets ────────────────────────────────────────────
 index_labels <- c(
   observed          = "Observed richness",
   diversity_shannon = "Shannon diversity",
@@ -47,24 +47,28 @@ index_labels <- c(
   Phylogenetic.PD   = "Faith's PD"
 )
 
-# ── Group levels and colours (col_color variable) ─────────────────────────────
-group_levels  <- c("Non-symptomatic control", "Non-symptomatic mulch",
-                   "Symptomatic control",     "Symptomatic mulch")
-group_palette <- c("#1b9e77", "#66c2a5", "#d95f02", "#fc8d62")
+# ── Group factor levels, colours, and display labels ─────────────────────────
+# group_levels: unique values of col_color in the order you want them plotted.
+group_levels  <- c("Control", "Treatment A", "Treatment B")   # ← EDIT
 
-# ── Mapping from raw col_color values to pretty group labels ──────────────────
-# Edit keys to match the actual values in your metadata.
-group_recode <- c(
-  "healthy-control"  = "Non-symptomatic control",
-  "healthy-mulch"    = "Non-symptomatic mulch",
-  "diseased-control" = "Symptomatic control",
-  "diseased-mulch"   = "Symptomatic mulch"
-)
+# group_palette: one hex colour per group, same order as group_levels.
+group_palette <- c("#1b9e77", "#d95f02", "#7570b3")           # ← EDIT
+
+# group_recode: optional rename of raw metadata values → pretty display labels.
+# Keys = raw values in col_color; values = labels used in figures.
+# Set to c() if no renaming is needed.
+group_recode  <- c(
+  "ctrl"        = "Control",
+  "treatment_a" = "Treatment A",
+  "treatment_b" = "Treatment B"
+)   # ← EDIT or set to c()
 
 # ── Indices to log1p-transform before mixed modelling ─────────────────────────
+# Highly right-skewed indices (e.g. observed richness, Faith's PD) benefit from
+# log(x + 1) transformation. Remove any index that is already near-normal.
 log1p_indices <- c("observed", "Phylogenetic.PD")
 
-# ── Output paths ─────────────────────────────────────────────────────────────
+# ── Output paths ──────────────────────────────────────────────────────────────
 dir.create("results", showWarnings = FALSE)
 dir.create("figures", showWarnings = FALSE)
 ```
